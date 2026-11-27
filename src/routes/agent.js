@@ -835,13 +835,13 @@ if (status === "stolen") {
 
   const evidenceRequest = await db.query(
     `
-    UPDATE devices
-    SET evidence_request_pending = FALSE
+    SELECT machine_id
+    FROM devices
     WHERE machine_id = $1
       AND agent_token = $2
       AND status = 'stolen'
       AND evidence_request_pending = TRUE
-    RETURNING machine_id
+    LIMIT 1
     `,
     [machineId, req.agentToken]
   );
@@ -865,7 +865,6 @@ if (status === "stolen") {
   );
 
 }
-
       return res.json({
 
         success: true,
@@ -1176,6 +1175,7 @@ router.post(
 
       if (!device) {
         console.log("🚨 Camera upload rejected:", machineId);
+
         return res.status(401).json({
           error: "Invalid device authentication"
         });
@@ -1185,15 +1185,19 @@ router.post(
         req.file.originalname || "camera.jpg"
       );
 
+      // Upload photograph to Cloudinary.
       const cloudResult = await uploadEvidence(
         req.file.buffer,
         safeFileName
       );
 
       if (!cloudResult || !cloudResult.public_id) {
-        throw new Error("Cloudinary did not return an evidence public ID");
+        throw new Error(
+          "Cloudinary did not return an evidence public ID"
+        );
       }
 
+      // Save evidence record in the database.
       await db.query(
         `
         INSERT INTO device_evidence
@@ -1229,18 +1233,63 @@ router.post(
         ]
       );
 
-      await sendEvidenceEmail(
+      console.log(
+        "✅ CAMERA EVIDENCE SAVED:",
+        machineId
+      );
+
+      // Clear the pending request only after
+      // the photograph has been successfully saved.
+      const completedRequest = await db.query(
+        `
+        UPDATE devices
+        SET evidence_request_pending = FALSE
+        WHERE machine_id = $1
+          AND agent_token = $2
+          AND status = 'stolen'
+          AND evidence_request_pending = TRUE
+        RETURNING machine_id
+        `,
+        [machineId, req.agentToken]
+      );
+
+      if (completedRequest.rows.length > 0) {
+        console.log(
+          "✅ EVIDENCE REQUEST COMPLETED:",
+          machineId
+        );
+      }
+
+      // Send the actual photograph as an email attachment.
+      const emailSent = await sendEvidenceEmail(
         machineId,
         req.file.buffer,
         safeFileName,
         "Camera"
       );
 
+      if (!emailSent) {
+        console.log(
+          "⚠️ CAMERA EVIDENCE SAVED, BUT EMAIL FAILED:",
+          machineId
+        );
+      }
+
+      // The photograph is safely stored even if email fails.
+      // Return HTTP 200 so Android does not unnecessarily
+      // retry uploading the same photograph.
       return res.json({
-        success: true
+        success: true,
+        evidence_saved: true,
+        email_sent: emailSent,
+        message: emailSent
+          ? "Evidence uploaded and email sent successfully"
+          : "Evidence uploaded, but email delivery failed"
       });
+
     } catch (err) {
       console.error("🔥 CAMERA ERROR:", err);
+
       return res.status(500).json({
         error: "Camera upload failed"
       });
